@@ -168,8 +168,48 @@ export default function App() {
   const [inlineTempEdc, setInlineTempEdc] = useState('');
   const inlineEdcInputRef = useRef(null);
 
-  const getActiveSesi = () => new Date().getHours() >= 20 ? 'Malam' : 'Siang';
-  const [selectedSesi, setSelectedSesi] = useState(getActiveSesi());
+  const getActiveSesi = (date = new Date()) => (date.getHours() >= 18 ? 'Malam' : 'Siang');
+  const [selectedSesi, setSelectedSesi] = useState(() => getActiveSesi());
+  const [isSesiManual, setIsSesiManual] = useState(false);
+  const [sesiChangeModal, setSesiChangeModal] = useState({ show: false, record: null, targetSesi: 'Siang' });
+  const [toastMessage, setToastMessage] = useState('');
+  const toastTimerRef = useRef(null);
+
+  const showToast = useCallback((message) => {
+    setToastMessage(message);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage('');
+    }, 3500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Sinkronisasi sesi otomatis: sebelum jam 18:00 = Siang, jam 18:00 ke atas = Malam
+  useEffect(() => {
+    if (isSesiManual) return;
+    const syncAutoSesi = () => {
+      const autoSesi = getActiveSesi();
+      setSelectedSesi(prev => (prev !== autoSesi ? autoSesi : prev));
+    };
+    syncAutoSesi();
+    const interval = setInterval(syncAutoSesi, 30000);
+    return () => clearInterval(interval);
+  }, [isSesiManual]);
+
+  const handleSelectSesi = (newSesi) => {
+    setSelectedSesi(newSesi);
+    setIsSesiManual(newSesi !== getActiveSesi());
+  };
+
+  const handleResetAutoSesi = () => {
+    setSelectedSesi(getActiveSesi());
+    setIsSesiManual(false);
+  };
 
   const formRef = useRef(null);
   const monitorRef = useRef(null);
@@ -442,11 +482,14 @@ export default function App() {
   // INLINE EDITING LOGIC
   // ==========================================
   const startInlineEdit = (record) => {
+    const recordSesi = record.sesi || 'Siang';
     setInlineEditId(record.id);
     setInlineTempEdc('');
     setInlineForm({
       nama: record.nama,
       lokasi: record.lokasi,
+      sesi: recordSesi,
+      originalSesi: recordSesi,
       topupDisplay: record.topup ? formatRp(record.topup) : '',
       topupRaw: record.topup || 0,
       topupDetails: record.topup_details || [],
@@ -483,6 +526,7 @@ export default function App() {
     const payload = {
       nama: inlineForm.nama,
       lokasi: inlineForm.lokasi,
+      sesi: inlineForm.sesi || 'Siang',
       topup: inlineForm.topupRaw,
       topup_details: inlineForm.topupDetails,
       ket: inlineForm.ket,
@@ -491,12 +535,49 @@ export default function App() {
       ntk20: Number(inlineForm.ntk20) || 0,
       ntk50: Number(inlineForm.ntk50) || 0,
     };
+    const sesiChanged = inlineForm.sesi && inlineForm.sesi !== inlineForm.originalSesi;
     try {
       await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'records', inlineEditId), payload);
       setInlineEditId(null);
       setInlineForm(null);
+      if (sesiChanged) {
+        showToast(`Data berhasil diperbarui dan dipindahkan ke Sesi ${payload.sesi}.`);
+      }
     } catch (error) {
       alert("⚠️ GAGAL MENGUPDATE DATA!");
+    }
+  };
+
+  const openChangeSesiModal = (record) => {
+    const currentSesi = record.sesi || 'Siang';
+    const targetSesi = currentSesi === 'Malam' ? 'Siang' : 'Malam';
+    setSesiChangeModal({ show: true, record, targetSesi });
+  };
+
+  const executeChangeSesi = async () => {
+    if (!user || !sesiChangeModal.record) return;
+
+    // PENGAMANAN: Blokir perubahan data saat jalan di localhost (DEV)
+    if (import.meta.env.DEV) {
+      alert("PENGAMANAN AKTIF: Anda sedang menjalankan aplikasi di mode lokal. Fungsi 'Ubah Sesi' dinonaktifkan agar data asli tidak berubah.");
+      setSesiChangeModal({ show: false, record: null, targetSesi: 'Siang' });
+      return;
+    }
+
+    const { record, targetSesi } = sesiChangeModal;
+    try {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'records', record.id), {
+        sesi: targetSesi
+      });
+      if (inlineEditId === record.id) {
+        cancelInlineEdit();
+      }
+      setSesiChangeModal({ show: false, record: null, targetSesi: 'Siang' });
+      showToast(`Sesi transaksi ${record.nama} berhasil diubah ke Sesi ${targetSesi}.`);
+    } catch (error) {
+      console.error("Gagal mengubah sesi data:", error);
+      alert("⚠️ GAGAL MENGUBAH SESI DATA!");
+      setSesiChangeModal({ show: false, record: null, targetSesi: 'Siang' });
     }
   };
 
@@ -652,6 +733,11 @@ export default function App() {
 
     const now = new Date();
     const jamInput = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const sesiToSave = isSesiManual ? selectedSesi : getActiveSesi(now);
+
+    if (!isSesiManual && sesiToSave !== selectedSesi) {
+      setSelectedSesi(sesiToSave);
+    }
 
     const payload = {
       tanggal: formData.tanggal, nama: formData.nama, lokasi: formData.lokasi,
@@ -659,13 +745,13 @@ export default function App() {
       tk20: Number(formData.tk20) || 0, tk50: Number(formData.tk50) || 0,
       ntk20: Number(formData.ntk20) || 0, ntk50: Number(formData.ntk50) || 0,
       jam_input: jamInput,
-      sesi: selectedSesi
+      sesi: sesiToSave
     };
 
     try {
       await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'records'), payload);
       setFormData(prev => ({ ...prev, nama: '', lokasi: '', topupDisplay: '', topupRaw: 0, topupDetails: [], tk20: '', tk50: '', ntk20: '', ntk50: '', ket: '' }));
-      alert("✅ Data berhasil disimpan dengan aman!");
+      alert(`✅ Data berhasil disimpan dengan aman ke Sesi ${sesiToSave}!`);
       
       setTimeout(() => { monitorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 150);
 
@@ -739,7 +825,7 @@ export default function App() {
     let result = [...records];
     if (filter.startDate) result = result.filter(r => r.tanggal >= filter.startDate);
     if (filter.endDate) result = result.filter(r => r.tanggal <= filter.endDate);
-    if (filter.sesi) result = result.filter(r => r.sesi === filter.sesi);
+    if (filter.sesi) result = result.filter(r => (r.sesi || 'Siang') === filter.sesi);
     if (isLokasiFilterInitialized) {
       if (filter.lokasi.length === 0) {
         result = []; // Kosongkan hasil jika tidak ada lokasi yang dipilih
@@ -793,7 +879,7 @@ export default function App() {
   const currentSums = calculateSums(filteredAndSortedRecords);
   
   const todaySesiRecords = useMemo(() => {
-    let filtered = records.filter(r => r.tanggal === formData.tanggal && r.sesi === selectedSesi);
+    let filtered = records.filter(r => r.tanggal === formData.tanggal && (r.sesi || 'Siang') === selectedSesi);
     filtered.sort((a, b) => {
       const timeA = a.jam_input || '';
       const timeB = b.jam_input || '';
@@ -1042,11 +1128,40 @@ export default function App() {
               
               {/* SECTION 1: FORM UTAMA (HANYA UNTUK TAMBAH DATA BARU) */}
               <div ref={formRef} className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-                <div className="bg-slate-50 px-6 py-4 border-b border-slate-200 flex justify-between items-center">
+                <div className="bg-slate-50 px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                   <h3 className="font-bold text-slate-800 flex items-center gap-2">
                     <svg className="w-5 h-5 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
                     Formulir Input Data Baru
                   </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-500">Sesi Input:</span>
+                    <select
+                      value={selectedSesi}
+                      onChange={(e) => handleSelectSesi(e.target.value)}
+                      className={`border rounded-lg px-2.5 py-1 outline-none focus:ring-2 focus:ring-emerald-500 text-xs font-bold shadow-sm cursor-pointer ${
+                        selectedSesi === 'Malam'
+                          ? 'border-purple-300 bg-purple-50 text-purple-700'
+                          : 'border-sky-300 bg-sky-50 text-sky-700'
+                      }`}
+                    >
+                      <option value="Siang">Siang</option>
+                      <option value="Malam">Malam</option>
+                    </select>
+                    {isSesiManual ? (
+                      <button
+                        type="button"
+                        onClick={handleResetAutoSesi}
+                        className="text-[10px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2 py-1 rounded-full transition-colors"
+                        title="Kembalikan ke mode otomatis berdasarkan jam (<18:00 Siang, ≥18:00 Malam)"
+                      >
+                        Manual • Reset Auto
+                      </button>
+                    ) : (
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full">
+                        Otomatis (&lt;18:00 Siang • ≥18:00 Malam)
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="p-6 md:p-8">
                   <form onSubmit={handleSubmit} className="space-y-8">
@@ -1179,16 +1294,34 @@ export default function App() {
               <div ref={monitorRef} className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
                 <div className="bg-slate-50 p-5 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                   <div>
-                    <div className="flex items-center gap-2 mb-1">
+                    <div className="flex flex-wrap items-center gap-2 mb-1">
                       <h3 className="font-bold text-slate-800 text-base">Monitor Transaksi Sesi</h3>
                       <select 
                         value={selectedSesi} 
-                        onChange={(e) => setSelectedSesi(e.target.value)} 
-                        className="border border-slate-300 rounded-lg px-2 py-1 outline-none focus:ring-2 focus:ring-emerald-500 text-sm font-bold text-emerald-700 bg-white shadow-sm cursor-pointer"
+                        onChange={(e) => handleSelectSesi(e.target.value)} 
+                        className={`border rounded-lg px-2 py-1 outline-none focus:ring-2 focus:ring-emerald-500 text-sm font-bold bg-white shadow-sm cursor-pointer ${
+                          selectedSesi === 'Malam'
+                            ? 'border-purple-300 text-purple-700'
+                            : 'border-sky-300 text-sky-700'
+                        }`}
                       >
                         <option value="Siang">Siang</option>
                         <option value="Malam">Malam</option>
                       </select>
+                      {isSesiManual ? (
+                        <button
+                          type="button"
+                          onClick={handleResetAutoSesi}
+                          className="text-[10px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2 py-0.5 rounded-full transition-colors"
+                          title="Kembalikan ke deteksi sesi otomatis berdasarkan jam"
+                        >
+                          Manual • Auto
+                        </button>
+                      ) : (
+                        <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                          Auto
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs font-medium text-slate-500">
                       Data tercatat untuk tanggal: <span className="font-bold text-emerald-600">{formatTanggalStandard(formData.tanggal)}</span>
@@ -1226,7 +1359,34 @@ export default function App() {
                         const isEditing = inlineEditId === r.id;
                         return (
                           <tr key={r.id} className={`${isEditing ? 'bg-emerald-50/50 ring-1 ring-emerald-200' : 'hover:bg-slate-50'} transition-colors`}>
-                            <td className="p-4 font-medium text-slate-500 text-xs whitespace-nowrap">{r.jam_input} WIB</td>
+                            <td className="p-4 font-medium text-slate-500 text-xs whitespace-nowrap">
+                              <div>{r.jam_input} WIB</div>
+                              {isEditing ? (
+                                <select
+                                  name="sesi"
+                                  value={inlineForm.sesi}
+                                  onChange={handleInlineChange}
+                                  className="mt-1.5 border border-emerald-400 rounded-md px-1.5 py-1 outline-none focus:ring-2 focus:ring-emerald-500 text-[11px] font-bold bg-white text-slate-800 cursor-pointer"
+                                >
+                                  <option value="Siang">Siang</option>
+                                  <option value="Malam">Malam</option>
+                                </select>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => requestActionWithAuth(r.tanggal, () => openChangeSesiModal(r))}
+                                  className={`mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors cursor-pointer ${
+                                    (r.sesi || 'Siang') === 'Malam'
+                                      ? 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100'
+                                      : 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                                  }`}
+                                  title={`Klik untuk ubah ke Sesi ${(r.sesi || 'Siang') === 'Malam' ? 'Siang' : 'Malam'}`}
+                                >
+                                  <span>{r.sesi || 'Siang'}</span>
+                                  <svg className="w-3 h-3 opacity-70" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"></path></svg>
+                                </button>
+                              )}
+                            </td>
                             
                             {/* KOLOM PETUGAS */}
                             <td className="p-4 font-semibold text-slate-800">
@@ -1577,7 +1737,7 @@ export default function App() {
                         <th className="p-4">Lokasi</th><th className="p-4 text-right">Top Up (Rp)</th><th className="p-4 text-center border-l border-slate-200 bg-slate-50/50">T.20</th><th className="p-4 text-center bg-slate-50/50">T.50</th><th className="p-4 text-center border-l border-slate-200 bg-slate-50/50">NT.20</th><th className="p-4 text-center bg-slate-50/50">NT.50</th><th className="p-4 text-right cursor-pointer" onClick={() => requestSort('total')}>Grand Total</th>
                       </tr></thead>
                       <tbody className="divide-y divide-slate-100 bg-white">{filteredAndSortedRecords.map(r => (
-                        <tr key={r.id} className="hover:bg-slate-50 transition-colors"><td className="p-4 font-semibold text-slate-700 whitespace-nowrap">{formatTanggalStandard(r.tanggal)}<span className="block text-[10px] text-slate-400 font-normal">{r.jam_input} WIB</span></td><td className="p-4 font-bold text-emerald-600 text-[10px] uppercase">{r.sesi}</td><td className="p-4 font-semibold text-slate-800">{r.nama}</td><td className="p-4 text-slate-600 font-medium">{r.lokasi}</td><td className="p-4 text-right font-bold text-emerald-600">{formatRp(r.topup)}</td><td className="p-4 text-center border-l border-slate-100 font-semibold text-blue-600">{r.tk20 || 0}</td><td className="p-4 text-center font-semibold text-blue-600">{r.tk50 || 0}</td><td className="p-4 text-center border-l border-slate-100 font-semibold text-orange-600">{r.ntk20 || 0}</td><td className="p-4 text-center font-semibold text-orange-600">{r.ntk50 || 0}</td><td className="p-4 text-right font-black text-slate-800">{formatRp(getRowTotal(r))}</td></tr>
+                        <tr key={r.id} className="hover:bg-slate-50 transition-colors"><td className="p-4 font-semibold text-slate-700 whitespace-nowrap">{formatTanggalStandard(r.tanggal)}<span className="block text-[10px] text-slate-400 font-normal">{r.jam_input} WIB</span></td><td className="p-4 whitespace-nowrap"><button type="button" onClick={() => requestActionWithAuth(r.tanggal, () => openChangeSesiModal(r))} className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase border transition-colors cursor-pointer ${(r.sesi || 'Siang') === 'Malam' ? 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100' : 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'}`} title={`Klik untuk ubah ke Sesi ${(r.sesi || 'Siang') === 'Malam' ? 'Siang' : 'Malam'}`}><span>{r.sesi || 'Siang'}</span><svg className="w-3 h-3 opacity-70" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"></path></svg></button></td><td className="p-4 font-semibold text-slate-800">{r.nama}</td><td className="p-4 text-slate-600 font-medium">{r.lokasi}</td><td className="p-4 text-right font-bold text-emerald-600">{formatRp(r.topup)}</td><td className="p-4 text-center border-l border-slate-100 font-semibold text-blue-600">{r.tk20 || 0}</td><td className="p-4 text-center font-semibold text-blue-600">{r.tk50 || 0}</td><td className="p-4 text-center border-l border-slate-100 font-semibold text-orange-600">{r.ntk20 || 0}</td><td className="p-4 text-center font-semibold text-orange-600">{r.ntk50 || 0}</td><td className="p-4 text-right font-black text-slate-800">{formatRp(getRowTotal(r))}</td></tr>
                       ))}
                       {filteredAndSortedRecords.length === 0 && <tr><td colSpan="10" className="p-16 text-center text-slate-400 font-medium italic">Tidak ada data transaksi yang sesuai dengan filter.</td></tr>}
                       </tbody></table>
@@ -2318,6 +2478,62 @@ export default function App() {
               </div>
             </form>
           </div>
+        </div>
+      )}
+
+      {/* MODAL KONFIRMASI UBAH SESI */}
+      {sesiChangeModal.show && sesiChangeModal.record && (
+        <div className="fixed inset-0 bg-slate-900/60 z-[100] flex items-center justify-center p-4 backdrop-blur-sm print:hidden">
+          <div className="bg-white p-6 rounded-3xl shadow-2xl max-w-sm w-full border border-slate-100 transform transition-all">
+            <div className="w-12 h-12 bg-indigo-50 text-indigo-600 rounded-full flex items-center justify-center mb-4 border border-indigo-100">
+              <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"></path></svg>
+            </div>
+            <h3 className="text-xl font-bold text-slate-800 mb-2">Ubah Sesi Transaksi</h3>
+            <p className="text-sm text-slate-600 mb-4 font-medium">
+              Pindahkan data transaksi <span className="font-bold text-slate-800">{sesiChangeModal.record.nama}</span> ({formatTanggalStandard(sesiChangeModal.record.tanggal)}, {sesiChangeModal.record.jam_input} WIB)?
+            </p>
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 mb-6 flex items-center justify-center gap-3">
+              <span className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                (sesiChangeModal.record.sesi || 'Siang') === 'Malam'
+                  ? 'bg-purple-50 text-purple-700 border-purple-200'
+                  : 'bg-sky-50 text-sky-700 border-sky-200'
+              }`}>
+                Sesi {sesiChangeModal.record.sesi || 'Siang'}
+              </span>
+              <svg className="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M14 5l7 7m0 0l-7 7m7-7H3"></path></svg>
+              <span className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                sesiChangeModal.targetSesi === 'Malam'
+                  ? 'bg-purple-100 text-purple-800 border-purple-300'
+                  : 'bg-sky-100 text-sky-800 border-sky-300'
+              }`}>
+                Sesi {sesiChangeModal.targetSesi}
+              </span>
+            </div>
+            <div className="flex gap-3 justify-end">
+              <button
+                type="button"
+                onClick={() => setSesiChangeModal({ show: false, record: null, targetSesi: 'Siang' })}
+                className="px-4 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors border border-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={executeChangeSesi}
+                className="px-4 py-2.5 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-md shadow-indigo-500/30 transition-all"
+              >
+                Ya, Ubah ke {sesiChangeModal.targetSesi}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TOAST NOTIFIKASI */}
+      {toastMessage && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[110] bg-slate-900 text-white px-5 py-3 rounded-2xl shadow-xl border border-slate-700 flex items-center gap-2.5 text-xs sm:text-sm font-semibold print:hidden">
+          <svg className="w-4 h-4 text-emerald-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"></path></svg>
+          <span>{toastMessage}</span>
         </div>
       )}
 
